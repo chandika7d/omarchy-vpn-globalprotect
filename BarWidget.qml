@@ -26,7 +26,13 @@ BarWidget {
   property bool popupOpen: false
   property string errorNote: ""   // alasan login ditolak saat fail-safe menghentikan container
 
-  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  // Bar vertikal (posisi kiri/kanan): teks di samping ikon tidak punya ruang, jadi
+  // label dimatikan dan hanya ikon yang tampil — sama seperti widget clock. Ukuran
+  // sumbu tipis sudah diambil WidgetButton dari root.barSize, dan PopupCard sudah
+  // menambatkan popup ke sisi bar (fixedEdge), jadi tidak ada yang perlu diatur lagi.
+  readonly property bool showLabel: !root.vertical && root.setting("showLabel", false)
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   function close() { popupOpen = false }
 
@@ -123,7 +129,7 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: (vpnState === "connected" ? root.iconOn : (vpnState === "error" || root.errorNote !== "") ? root.iconAlert : root.iconIdle)
-      + (root.setting("showLabel", false) ? " " + root.stateLabel() : "")
+      + (root.showLabel ? " " + root.stateLabel() : "")
     active: vpnState === "waiting"            // warna urgent = sedang menyambung
     dimmed: vpnState === "stopped" && root.errorNote === ""
     tooltipText: "GlobalProtect: " + root.stateLabel()

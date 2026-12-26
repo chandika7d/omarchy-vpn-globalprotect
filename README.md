@@ -211,6 +211,8 @@ docker image ls 'local/globalprotect-openconnect' -q | xargs -r docker image rm 
 ```
 .
 ├── manifest.json  BarWidget.qml  i18n/   ← widget (root repo = yang dibaca `omarchy plugin add`)
+├── preview.png                              ← gambar kartu di marketplace plugins.omarchy.org
+├── .qmllint.ini  lint.sh                    ← kebijakan qmllint milik shell + runner (0 error/0 warning)
 ├── install.sh                               ← pasang CLI + config (tanpa root)
 ├── sync.sh                                  ← tarik ulang dari mesin pengembang ke repo (tanpa .env)
 └── files/
@@ -220,7 +222,11 @@ docker image ls 'local/globalprotect-openconnect' -q | xargs -r docker image rm 
 
 Setelah mengubah sesuatu di mesin pengembang (`~/.config/globalprotect`, `~/.local/bin/globalprotect`,
 widget), jalankan `./sync.sh`, periksa `git diff` (tidak boleh ada `.env`, IP publik, atau nama klien),
-lalu commit. `easyconnect-sync` dan `setup-root.sh` adalah salinan dari repo EasyConnect — kalau helper
+lalu commit. Widget mendukung bar vertikal (`root.vertical`): label teks dimatikan di bar kiri/kanan,
+ikon tetap; ukuran sumbu tipis diambil `WidgetButton` dari `barSize` dan popup ditambatkan `PopupCard`
+ke sisi bar. Cek QML dengan `./lint.sh` — `qmllint -I "$OMARCHY_PATH/shell" *.qml` saja tidak bisa
+me-resolve modul `qs.*` untuk plugin di luar pohon shell (pemetaan itu hanya ada di runtime Quickshell).
+`easyconnect-sync` dan `setup-root.sh` adalah salinan dari repo EasyConnect — kalau helper
 berubah, perbarui keduanya. Pengguna lain memperbarui dengan `omarchy plugin update
 chandika.globalprotect` lalu `install.sh` lagi.
 

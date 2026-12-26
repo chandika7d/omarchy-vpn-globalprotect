@@ -13,7 +13,7 @@ rsync -a --delete --exclude .env --exclude 'config.bak.*' --exclude README.md --
   --exclude .gitignore "$HOME/.config/$VPN/" "$SRC/files/config/"
 cp -a "$HOME/.local/bin/$VPN" "$SRC/files/bin/$VPN"
 
-for f in manifest.json BarWidget.qml i18n; do
+for f in manifest.json BarWidget.qml i18n preview.png .qmllint.ini lint.sh; do
   rm -rf "$SRC/$f"
   cp -a "$PLUGIN/$f" "$SRC/"
 done
