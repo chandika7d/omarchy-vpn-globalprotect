@@ -1,0 +1,20 @@
+{
+  "title": "GlobalProtect VPN",
+  "state.stopped": "mati",
+  "state.waiting": "menyambung",
+  "state.connected": "tersambung",
+  "state.error": "perlu setup",
+  "detail.stopped": "Container mati. Klik kanan atau Start untuk menyambung otomatis.",
+  "detail.waiting": "Container jalan, sedang login otomatis (password dari .env, cookie cache).",
+  "detail.connected": {
+    "other": "Tunnel aktif · %1 route"
+  },
+  "detail.synced": "route & DNS sudah tersinkron ke host",
+  "detail.error": "Docker belum bisa dipakai tanpa sudo. Jalankan sekali di terminal: easyconnect setup — lalu reboot.",
+  "action.start": "Start",
+  "action.stop": "Stop",
+  "action.login": "Login",
+  "action.sync": "Sync routes",
+  "action.logs": "Log",
+  "action.refresh": "Refresh"
+}

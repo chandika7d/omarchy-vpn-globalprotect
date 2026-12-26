@@ -1,0 +1,21 @@
+{
+  "title": "GlobalProtect VPN",
+  "state.stopped": "off",
+  "state.waiting": "connecting",
+  "state.connected": "connected",
+  "state.error": "needs setup",
+  "detail.stopped": "Container is off. Right-click or press Start to connect automatically.",
+  "detail.waiting": "Container is running and signing in automatically (password from .env, cookie cache).",
+  "detail.connected": {
+    "one": "Tunnel up · %1 route",
+    "other": "Tunnel up · %1 routes"
+  },
+  "detail.synced": "routes & DNS synced to host",
+  "detail.error": "Docker is not reachable without sudo. Run once in a terminal: easyconnect setup — then reboot.",
+  "action.start": "Start",
+  "action.stop": "Stop",
+  "action.login": "Login",
+  "action.sync": "Sync routes",
+  "action.logs": "Logs",
+  "action.refresh": "Refresh"
+}

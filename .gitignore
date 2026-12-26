@@ -1,0 +1,10 @@
+# Rahasia — jangan pernah di-commit
+.env
+*.env
+!.env.example
+
+# Backup lokal config
+config.bak.*
+
+__pycache__/
+*.pyc

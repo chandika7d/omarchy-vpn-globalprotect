@@ -1,0 +1,54 @@
+{
+  "$schema": "https://raw.githubusercontent.com/omarchy/omarchy/main/schemas/plugin.json",
+  "schemaVersion": 1,
+  "id": "chandika.globalprotect",
+  "name": "GlobalProtect VPN",
+  "version": "0.1.0",
+  "author": "chandika",
+  "license": "MIT",
+  "description": "Palo Alto GlobalProtect (gpclient) dari bar: status tunnel, start/stop, start/stop dengan login otomatis, sync route & DNS private ke host, dan log.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "GlobalProtect VPN",
+    "description": "Ikon VPN di bar. Klik kiri: popup status + tombol Start/Stop/Sync routes/Log. Klik kanan: start/stop cepat. Login otomatis dari .env (cookie cache), tanpa UI. Mengendalikan container docker 'globalprotect' lewat ~/.local/bin/globalprotect (butuh sudoless Docker + helper root dari `easyconnect setup`).",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "autoSync": true,
+      "pollIntervalSec": 5,
+      "showLabel": false
+    },
+    "schema": [
+      {
+        "key": "autoSync",
+        "type": "boolean",
+        "label": "Auto-sync routes & DNS",
+        "defaultValue": true,
+        "description": " Begitu tunnel VPN hidup, pasang otomatis route + DNS private ke host (easyconnect sync)."
+      },
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "label": "Poll interval (seconds)",
+        "min": 2,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 5,
+        "description": "Seberapa sering status dibaca saat container menyala. Saat mati widget tidak melakukan apa-apa."
+      },
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show text label",
+        "defaultValue": false,
+        "description": "Tampilkan tulisan di sebelah ikon."
+      }
+    ]
+  }
+}

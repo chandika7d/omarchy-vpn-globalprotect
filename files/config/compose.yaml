@@ -1,0 +1,31 @@
+# GlobalProtect (Palo Alto) via gpclient (GlobalProtect-openconnect) di container — tunnel dikurung di container,
+# host hanya mengambil route + DNS yang dipilih lewat `globalprotect sync` (helper vpn-sync, table 231).
+name: globalprotect
+
+services:
+  globalprotect:
+    image: ${GP_IMAGE:-local/globalprotect-openconnect:latest}
+    build:
+      context: .
+      args:
+        GP_BASE_TAG: ${GP_BASE_TAG:-latest}
+    container_name: globalprotect
+    hostname: globalprotect
+    # MAC tetap: gpclient/HIP mengikat identitas perangkat ke MAC; tanpa pin Docker memberi MAC acak tiap recreate.
+    mac_address: "02:42:ac:15:00:02"
+    restart: "no"          # loop reconnect sudah di gpclient; password salah dihentikan fail-safe `globalprotect start/status`
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    environment:
+      GP_PORTAL: ${GP_PORTAL:?}
+      GP_USER: ${GP_USER:?}
+      GP_PASSWORD: ${GP_PASSWORD:?}
+      GP_HIP: ${GP_HIP:-0}
+      GP_IFACE: ${GP_IFACE:-tun0}
+      GP_EXTRA_OPTS: ${GP_EXTRA_OPTS:-}
+    volumes:
+      - ${GP_DATA:?}:/root     # cookie cache & config gpclient tersimpan di ~/.gpdata

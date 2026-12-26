@@ -1,0 +1,37 @@
+# ~/.config/globalprotect/config — pengaturan GlobalProtect (non-rahasia). Override/rahasia taruh di .env (chmod 600).
+# Dibaca oleh ~/.local/bin/globalprotect.
+
+# Alamat portal/gateway GlobalProtect, mis. "gp.contoh.co.id" atau "https://gp.contoh.co.id".
+# Kalau server-nya gateway (bukan portal), tambahkan --as-gateway di GP_EXTRA_OPTS.
+GP_PORTAL="${GP_PORTAL:-}"
+GP_USER="${GP_USER:-}"
+GP_PASSWORD=***
+
+# 1 = kirim laporan HIP (--hip) kalau gateway mewajibkan (coba 0 dulu).
+GP_HIP="${GP_HIP:-0}"
+
+# Opsi tambahan untuk `gpclient connect`, mis. "--as-gateway" atau "-g nama-gateway".
+GP_EXTRA_OPTS="${GP_EXTRA_OPTS:-}"
+
+# Versi image: tag base di Docker Hub (latest) → image lokal local/globalprotect-openconnect:<tag>
+GP_BASE_TAG="${GP_BASE_TAG:-latest}"
+
+# Interface tunnel di container
+GP_IFACE="${GP_IFACE:-tun0}"
+
+# Domain private yang DNS-nya lewat VPN (spasi). Server tidak mengirim search-domain (split DNS: none), jadi default:
+# domain perusahaan dari nama gateway. Kosong = tidak ada DNS yang diubah (hanya route).
+GP_DOMAINS="${GP_DOMAINS:-}"
+GP_DNS="${GP_DNS:-}"
+GP_DNS_ALL="${GP_DNS_ALL:-0}"
+
+# Route tambahan manual (CIDR, pisah spasi, KUTIP nilainya di .env). Gateway banyak kebijakan FULL-TUNNEL (default route via tun0), jadi host
+# hanya mengambil range private ini lewat VPN — internet tetap lokal. Tambahkan range internal kantor kamu di .env.
+# Jangan masukkan 192.168.0.0/16 (LAN) atau 172.17-20/16 (docker).
+GP_EXTRA_ROUTES="${GP_EXTRA_ROUTES:-10.0.0.0/8}"
+GP_ALLOW_DEFAULT="${GP_ALLOW_DEFAULT:-0}"
+
+# Table routing & prioritas rule di host (230 = EasyConnect, 231 = GlobalProtect). Link bridge: kosong = auto.
+GP_ROUTE_TABLE="${GP_ROUTE_TABLE:-231}"
+GP_ROUTE_PRIO="${GP_ROUTE_PRIO:-2310}"
+GP_LINK="${GP_LINK:-}"

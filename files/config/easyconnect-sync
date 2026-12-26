@@ -1,0 +1,135 @@
+#!/bin/bash
+# easyconnect-sync — helper root. Dipasang sebagai /usr/local/bin/easyconnect-sync (root:root 0755)
+# oleh `easyconnect setup`, lalu dipanggil TANPA password dari ~/.local/bin/easyconnect lewat sudoers:
+#   jessica ALL=(root) NOPASSWD: /usr/local/bin/easyconnect-sync
+#
+#   sudo easyconnect-sync apply <request-file>   pasang route + rule + DNS VPN di host
+#   sudo easyconnect-sync clear                  lepas semuanya
+#
+# Karena jalan sebagai root, SEMUA isi request file divalidasi ketat (regex + oktet <= 255).
+# Format request (satu per baris):
+#   table 230 | prio 2300 | link docker0 | mtu 1400 | via 172.17.0.2
+#   route 10.0.0.0/8 | dns 10.1.1.1 | domain corp.contoh.co.id
+set -euo pipefail
+
+ACTION="${1:-}"
+REQ="${2:-}"
+STATE_DIR=/run/easyconnect-sync
+STATE="$STATE_DIR/applied"
+
+IP_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+DNS_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]{1,5})?$'   # IP atau IP:port (mis. forwarder lokal 127.0.0.1:5354)
+CIDR_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$'
+DOM_RE='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'
+NUM_RE='^[0-9]{1,5}$'
+LINK_RE='^[A-Za-z0-9._-]{1,15}$'
+
+die() { echo "easyconnect-sync: $*" >&2; exit 2; }
+
+valid_ip() {
+  local o
+  [[ $1 =~ $IP_RE ]] || return 1
+  for o in ${1//./ }; do (( o <= 255 )) || return 1; done
+}
+
+valid_dns() {
+  local a=${1%:*} p=""
+  [[ $1 =~ $DNS_RE ]] || return 1
+  valid_ip "$a" || return 1
+  if [[ $1 == *:* ]]; then p=${1#*:}; (( p >= 1 && p <= 65535 )); fi
+}
+
+valid_cidr() {
+  local c=$1
+  [[ $c =~ $CIDR_RE ]] || return 1
+  valid_ip "${c%/*}" || return 1
+  if [[ $c == */* ]]; then (( ${c#*/} <= 32 )); fi
+}
+
+# Lepas apa yang pernah dipasang. Tanpa argumen = SEMUA vpn (semua state); dengan argumen table = hanya vpn itu
+# (EasyConnect table 230, GlobalProtect table 231, dst.) supaya dua VPN bisa hidup berdampingan.
+clear_current() {
+  local table="" link="" k v f
+  local -a states=()
+  if [[ -n ${1:-} ]]; then
+    [[ -f $STATE_DIR/applied-$1 ]] && states=("$STATE_DIR/applied-$1")
+  else
+    states=("$STATE_DIR"/applied-*)
+    [[ -f $STATE ]] && states+=("$STATE")   # state lama (sebelum per-table)
+  fi
+  for f in "${states[@]}"; do
+    [[ -f $f ]] || continue
+    table= link=
+    while read -r k v; do
+      case $k in table) table=$v ;; link) link=$v ;; esac
+    done < "$f"
+    table=${table:-230}
+    link=${link:-docker0}
+    while ip rule del table "$table" 2>/dev/null; do :; done
+    ip route flush table "$table" 2>/dev/null || true
+    resolvectl revert "$link" 2>/dev/null || true
+    rm -f "$f"
+  done
+}
+
+apply() {
+  [[ -f $REQ ]] || die "request file tidak ada"
+  local table=230 prio=2300 link=docker0 mtu=1400 via= dns_all=0
+  local -a routes=() dns=() domains=()
+  local line key rest r
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ -z $line || $line == \#* ]] && continue
+    key=${line%% *}
+    rest=${line#* }
+    [[ $key == "$line" ]] && rest=""
+    case $key in
+      table) [[ $rest =~ $NUM_RE ]] || die "table tidak valid"; table=$rest ;;
+      prio)  [[ $rest =~ $NUM_RE ]] || die "prio tidak valid"; prio=$rest ;;
+      link)  [[ $rest =~ $LINK_RE ]] || die "link tidak valid"; link=$rest ;;
+      mtu)   if [[ $rest =~ $NUM_RE ]] && (( rest >= 576 && rest <= 9000 )); then mtu=$rest; else die "mtu tidak valid"; fi ;;
+      via)   valid_ip "$rest" || die "via tidak valid"; via=$rest ;;
+      route) valid_cidr "$rest" || die "route tidak valid: $rest"; routes+=("$rest") ;;
+      dns)   for r in $rest; do valid_dns "$r" || die "dns tidak valid"; dns+=("$r"); done ;;
+      domain)
+        for r in $rest; do
+          if [[ $r == ALL ]]; then dns_all=1; else [[ $r =~ $DOM_RE ]] || die "domain tidak valid"; domains+=("$r"); fi
+        done ;;
+      *) die "baris tidak dikenal: $key" ;;
+    esac
+  done < "$REQ"
+  [[ -n $via ]] || die "via wajib"
+  ip link show dev "$link" >/dev/null 2>&1 || die "interface $link tidak ada di host (docker daemon jalan?)"
+
+  clear_current "$table"   # hanya table vpn ini, vpn lain tidak tersentuh
+  for r in "${routes[@]}"; do
+    ip route replace "$r" via "$via" dev "$link" mtu "$mtu" table "$table"
+  done
+  # DNS server VPN harus bisa dijangkau lewat tunnel → /32 eksplisit (forwarder lokal 127.x tidak butuh route)
+  for r in "${dns[@]}"; do
+    r=${r%:*}
+    [[ $r == 127.* ]] && continue
+    ip route replace "$r/32" via "$via" dev "$link" mtu "$mtu" table "$table"
+  done
+  # Traffic lokal dicek tabel ini dulu; route lain tetap lewat main (cara resmi docker-easyconnect)
+  ip rule add iif lo table "$table" priority "$prio" 2>/dev/null || true
+
+  if (( ${#dns[@]} )); then resolvectl dns "$link" "${dns[@]}"; fi
+  # domain ALL = semua query DNS lewat DNS VPN selama tersambung (routing domain "~.")
+  if (( dns_all )); then resolvectl domain "$link" "~."
+  elif (( ${#domains[@]} )); then
+    local -a dom=()
+    for r in "${domains[@]}"; do dom+=("~$r"); done
+    resolvectl domain "$link" "${dom[@]}"
+  fi
+
+  mkdir -p "$STATE_DIR"
+  printf 'table %s\nlink %s\n' "$table" "$link" > "$STATE_DIR/applied-$table"
+  echo "OK: ${#routes[@]} route + ${#dns[@]} DNS via $via ($link) → table $table, rule iif lo prio $prio; domain: ${domains[*]:-—}$([[ $dns_all == 1 ]] && echo ' + SEMUA (~.)')"
+}
+
+case $ACTION in
+  apply) apply ;;
+  clear) shift; clear_current "${1:-}"; echo "OK: route/rule/DNS VPN dilepas dari host${1:+ (table $1)}" ;;
+  *) die "pakai: easyconnect-sync apply <request-file> | clear [table]" ;;
+esac

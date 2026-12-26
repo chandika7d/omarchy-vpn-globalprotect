@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# globalprotect — kendali Palo Alto GlobalProtect (gpclient / GlobalProtect-openconnect) di container, Omarchy.
+# Tunnel dikurung di container; host hanya mengambil route + DNS pilihan lewat `sync` (helper root easyconnect-sync, table 231).
+#
+#   globalprotect build                   build image lokal (base yuezk/globalprotect-openconnect + iptables)
+#   globalprotect start | stop | restart  nyalakan / matikan (login otomatis dari .env, cookie cache di ~/.gpdata)
+#   globalprotect status [--json]         status: container, tunnel, route, DNS (dibaca widget bar)
+#   globalprotect sync | unsync           pasang / lepas route + DNS VPN di host (helper root, tanpa password)
+#   globalprotect routes                  route, rule & DNS yang dipasang di host
+#   globalprotect log [-f] [-a]           log container (-a = mentah)
+#   globalprotect logs                    buka terminal baru yang mengikuti log
+#   globalprotect edit                    buka ~/.config/globalprotect/.env
+#   globalprotect setup                   SEKALI, butuh password: grup docker, helper root + sudoers (image dibuat sendiri oleh start)
+#   globalprotect compose ...             akses docker compose langsung
+set -euo pipefail
+
+DIR="$HOME/.config/globalprotect"
+CONFIG="$DIR/config"
+NAME=globalprotect
+PROJ=globalprotect
+HELPER=/usr/local/bin/easyconnect-sync   # helper root generik (dipakai bersama EasyConnect; sudoers NOPASSWD)
+SOCK="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+SOCK="${SOCK#unix://}"
+PY=/usr/bin/python3
+[[ -x $PY ]] || PY=python3
+
+# ---- konfigurasi ----
+GP_PORTAL= GP_USER= GP_PASSWORD= GP_HIP=0 GP_EXTRA_OPTS= GP_BASE_TAG=latest GP_IFACE=tun0
+GP_DOMAINS= GP_DNS= GP_DNS_ALL=0 GP_EXTRA_ROUTES= GP_ALLOW_DEFAULT=0
+GP_ROUTE_TABLE=231 GP_ROUTE_PRIO=2310 GP_LINK=
+# shellcheck source=/dev/null
+[[ -r $CONFIG ]] && source "$CONFIG"
+ENV_FILE="${GP_ENV_FILE:-$DIR/.env}"
+if [[ -r $ENV_FILE ]]; then set -a; source "$ENV_FILE"; set +a; fi
+: "${GP_HIP:=0}" "${GP_BASE_TAG:=latest}" "${GP_IFACE:=tun0}" "${GP_DNS_ALL:=0}" "${GP_ALLOW_DEFAULT:=0}"
+: "${GP_ROUTE_TABLE:=231}" "${GP_ROUTE_PRIO:=2310}" "${GP_LINK:=}"
+GP_IMAGE="local/globalprotect-openconnect:${GP_BASE_TAG}"
+
+say() { printf '%s\n' "$*"; }
+err() { printf '%s\n' "$*" >&2; }
+is_tty() { [[ -t 1 ]]; }
+notify() {
+  if ! is_tty && command -v omarchy-notification-send >/dev/null; then
+    omarchy-notification-send "GlobalProtect: $1" "$2" >/dev/null 2>&1 || true
+  fi
+}
+
+# ---- docker: tanpa sudo setelah grup docker aktif; sebelum reboot pakai newgrp (sg tidak ada di Omarchy) ----
+dk() {
+  if [[ -w $SOCK ]]; then docker "$@"
+  elif command -v newgrp >/dev/null && id -nG "$USER" 2>/dev/null | grep -qw docker; then
+    newgrp docker <<< "$(printf '%q ' docker "$@")"
+  else
+    return 125
+  fi
+}
+docker_ok() { dk info --format '{{.ServerVersion}}' >/dev/null 2>&1; }
+need_docker() {
+  if docker_ok; then return 0; fi
+  err "Docker belum bisa dipakai tanpa sudo — jalankan sekali: easyconnect setup (grup docker), lalu reboot."
+  notify "Docker butuh setup" "Jalankan: easyconnect setup (sekali), lalu reboot."
+  return 125
+}
+running() { [[ "$(dk inspect -f '{{.State.Running}}' $NAME 2>/dev/null || echo false)" == true ]]; }
+tun_if() {
+  dk exec $NAME sh -c "for d in /sys/class/net/*; do n=\${d##*/}; case \$n in ${GP_IFACE}) printf '%s' \"\$n\"; exit 0;; esac; done; exit 1" 2>/dev/null
+}
+container_ip() { dk inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $NAME 2>/dev/null; }
+container_resolv() { dk exec $NAME cat /etc/resolv.conf 2>/dev/null || true; }
+tun_mtu() { dk exec $NAME cat "/sys/class/net/$1/mtu" 2>/dev/null || echo 1400; }
+tun_has_routes() { dk exec $NAME grep -qE "^$1[[:space:]]" /proc/net/route 2>/dev/null; }
+
+# Interface host yang jadi gateway ke container (bridge compose br-<12 digit network id>)
+host_link() {
+  local link="$GP_LINK" nid
+  if [[ -n $link && -e /sys/class/net/$link ]]; then printf '%s' "$link"; return 0; fi
+  nid=$(dk inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}' $NAME 2>/dev/null || true)
+  if [[ -n $nid && -e /sys/class/net/br-${nid:0:12} ]]; then printf 'br-%s' "${nid:0:12}"; return 0; fi
+  return 1
+}
+
+tun_routes() {  # $1 = iface tunnel, $2 = ip container → daftar CIDR (baris baru)
+  local -a flags=()
+  if [[ $GP_ALLOW_DEFAULT == 1 ]]; then flags+=(--allow-default); fi
+  dk exec $NAME cat /proc/net/route 2>/dev/null | $PY "$DIR/route-parse.py" "$1" "$2" ${flags[@]+"${flags[@]}"}
+}
+
+# DNS & domain: manual (GP_DNS/GP_DOMAINS) menang; kalau kosong: resolv.conf container, lalu log gpclient
+# ("VPN DNS: a, b" / "VPN search domains: x, y") — gpclient tidak menulis nameserver ke resolv.conf di container.
+vpn_dns_domains() {
+  local res log
+  res=$(container_resolv)
+  log=$(dk logs --tail 300 "$NAME" 2>&1 | tr -d '\r')
+  REPLY_DNS=$GP_DNS; REPLY_DOMAINS=$GP_DOMAINS
+  [[ -z $REPLY_DNS ]] && REPLY_DNS=$(awk '/^[[:space:]]*nameserver/{print $2}' <<<"$res" | grep -v '^127\.' | tr '\n' ' ' || true)
+  [[ -z $REPLY_DNS ]] && REPLY_DNS=$(grep -oE 'VPN DNS: .*' <<<"$log" | tail -1 | sed 's/^VPN DNS: //' | grep -vi '^none$' | tr -s ', ' '  ' | sed 's/^ //;s/ $//' | tr '\n' ' ' || true)
+  [[ -z $REPLY_DOMAINS ]] && REPLY_DOMAINS=$(awk '/^[[:space:]]*(search|domain)/{for(i=2;i<=NF;i++) printf "%s ", $i}' <<<"$res" | tr ' ' '\n' | grep -vE '^\.?$' | tr '\n' ' ' || true)
+  [[ -z $REPLY_DOMAINS ]] && REPLY_DOMAINS=$(grep -oE 'VPN search domains: .*' <<<"$log" | tail -1 | sed 's/^VPN search domains: //' | grep -vi '^none$' | tr -s ', ' '  ' | sed 's/^ //;s/ $//' | tr '\n' ' ' || true)
+  REPLY_DNS=${REPLY_DNS% }; REPLY_DOMAINS=${REPLY_DOMAINS% }
+}
+
+# ---- fail-safe: login ditolak → hentikan container agar tidak mengulang (server bisa mengunci akun) ----
+ERR_FILE="${XDG_RUNTIME_DIR:-/tmp}/globalprotect.last-error"
+auth_failure() {  # cetak baris penyebab kalau ada di log terakhir
+  dk logs --tail 80 "$NAME" 2>&1 | tr -d '\r' \
+    | grep -iE '(authentication|auth)[ _-]?(failed|error|rejected)|invalid (username|password|credentials?)|incorrect (password|credentials?)|login (was )?failed|wrong (password|credentials?)|401 unauthorized' \
+    | tail -1 | cut -c1-160
+}
+stop_on_auth_failure() {
+  local reason
+  reason=$(auth_failure) || true
+  [[ -n $reason ]] || return 1
+  dk stop -t 3 "$NAME" >/dev/null 2>&1 || true
+  printf '%s\n' "$reason" > "$ERR_FILE"
+  REASON="$reason"
+  return 0
+}
+
+call_helper() {  # $1 = apply|clear, $2 = argumen
+  if [[ ! -x $HELPER ]]; then
+    err "Helper $HELPER belum terpasang. Jalankan sekali: easyconnect setup"
+    notify "Butuh setup sekali" "Jalankan di terminal: easyconnect setup (lalu reboot)."
+    return 1
+  fi
+  if (( EUID == 0 )); then "$HELPER" "$@"
+  elif ! sudo -n "$HELPER" "$@"; then
+    err "sudo menolak tanpa password. Jalankan sekali: easyconnect setup (memasang aturan NOPASSWD untuk helper)."
+    return 1
+  fi
+}
+
+compose() {
+  [[ -n $GP_PORTAL && -n $GP_USER ]] || { err "GP_PORTAL/GP_USER/GP_PASSWORD belum diisi di $ENV_FILE (globalprotect edit)"; return 1; }
+  export GP_IMAGE GP_BASE_TAG GP_DATA="$HOME/.gpdata"
+  export GP_PORTAL GP_USER GP_PASSWORD GP_HIP GP_IFACE GP_EXTRA_OPTS
+  dk compose -p "$PROJ" -f "$DIR/compose.yaml" "$@"
+}
+image_ready() { dk image inspect "$GP_IMAGE" >/dev/null 2>&1; }
+open_terminal() {
+  if command -v omarchy-launch-terminal >/dev/null; then omarchy-launch-terminal bash -lc "$1" >/dev/null 2>&1 &
+  elif command -v xdg-terminal-exec >/dev/null; then xdg-terminal-exec bash -lc "$1" >/dev/null 2>&1 &
+  else err "Tidak ada launcher terminal (omarchy-launch-terminal / xdg-terminal-exec)."; fi
+}
+
+# ---- perintah ----
+cmd_build() {
+  need_docker
+  say "Build image $GP_IMAGE (base yuezk/globalprotect-openconnect:$GP_BASE_TAG + iptables + entrypoint)…"
+  # docker build langsung (bukan compose build) supaya tidak butuh GP_PORTAL dulu
+  dk build -q -t "$GP_IMAGE" --build-arg "GP_BASE_TAG=$GP_BASE_TAG" "$DIR" 2>&1 \
+    | grep -vE 'Pulling|Downloading|Extracting|Waiting|Verifying|Pull complete|Already exists|Download complete|^sha256:' || true
+  image_ready && say "Image siap: $GP_IMAGE"
+}
+
+cmd_start() {
+  need_docker
+  [[ -n $GP_PORTAL && -n $GP_USER && -n $GP_PASSWORD ]] || { err "Isi GP_PORTAL, GP_USER, GP_PASSWORD dulu: globalprotect edit"; return 1; }
+  if running; then say "Container $NAME sudah jalan."; return 0; fi
+  image_ready || cmd_build
+  mkdir -p "$HOME/.gpdata"
+  rm -f "$ERR_FILE"
+  compose up -d
+  say "Container $NAME nyala, login ke $GP_PORTAL…"
+  local i REASON="" tun
+  for i in $(seq 1 25); do
+    sleep 2
+    if tun=$(tun_if) && tun_has_routes "$tun"; then say "Tersambung (tunnel $tun aktif, route sudah di-push)."; return 0; fi
+    if stop_on_auth_failure; then
+      err "Login DITOLAK: $REASON"
+      err "Container dihentikan agar tidak mengulang login. Periksa .env (globalprotect edit) lalu: globalprotect start"
+      notify "Login ditolak" "$REASON — container dihentikan, tidak retry."
+      return 1
+    fi
+    running || { err "Container berhenti sebelum tersambung — cek: globalprotect log"; return 1; }
+  done
+  say "Belum tersambung setelah 50 detik — cek: globalprotect status / globalprotect log"
+}
+
+cmd_stop() {
+  need_docker
+  if running; then compose down --remove-orphans 2>/dev/null || dk rm -f "$NAME" >/dev/null 2>&1 || true; else say "Container $NAME sudah mati."; fi
+  cmd_unsync || true
+  say "Container $NAME mati; route/DNS VPN di host dilepas."
+}
+
+cmd_unsync() { call_helper clear "$GP_ROUTE_TABLE"; }
+
+cmd_sync() {
+  need_docker
+  if ! running; then err "Container $NAME belum jalan. globalprotect start dulu."; return 1; fi
+  local tun ip mtu routes="" dns domains REPLY_DNS REPLY_DOMAINS link req n k ok=0
+  if ! tun=$(tun_if); then err "Tunnel belum aktif (belum login). Cek: globalprotect log"; return 2; fi
+  tun_has_routes "$tun" || { err "Tunnel $tun ada tapi belum ada route — tunggu beberapa detik lalu ulangi."; return 2; }
+  # Gateway full-tunnel (default route via tun) tapi tanpa GP_EXTRA_ROUTES → host hanya dapat /32 yang di-push: ingatkan.
+  if dk exec $NAME grep -qE "^${tun}[[:space:]]+00000000[[:space:]]" /proc/net/route 2>/dev/null && [[ -z $GP_EXTRA_ROUTES ]]; then
+    err "Catatan: gateway memberi default route (full-tunnel) dan GP_EXTRA_ROUTES kosong — host hanya mendapat /32 yang di-push."
+    err "Isi GP_EXTRA_ROUTES di .env (mis. \"10.0.0.0/8\", kutip bila beberapa range) supaya jaringan internal lewat VPN."
+  fi
+  ip=$(container_ip)
+  mtu=$(tun_mtu "$tun")
+  routes=$(tun_routes "$tun" "$ip" || true)
+  link=$(host_link) || { err "Interface host ke container tidak ditemukan (GP_LINK='$GP_LINK'). Cek: ip -br addr"; return 1; }
+  vpn_dns_domains; dns=$REPLY_DNS; domains=$REPLY_DOMAINS
+  if [[ -z $domains && $GP_DNS_ALL == 1 ]]; then domains="ALL"; fi
+  if [[ -z $domains ]]; then dns=""; fi   # tanpa domain yang dirutekan → jangan pasang DNS per-link (membuat resolved goyang)
+
+  # Trafik host yang diteruskan ke tunnel harus di-NAT di dalam container (image tidak melakukannya)
+  dk exec $NAME sh -c "iptables -t nat -C POSTROUTING -o $tun -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o $tun -j MASQUERADE" 2>/dev/null \
+    || err "Catatan: tidak bisa memasang MASQUERADE di container."
+
+  req=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/globalprotect-sync.XXXXXX")
+  # Tahap 1: route dulu (tanpa DNS) supaya DNS VPN bisa dijangkau dari host untuk dicek
+  {
+    echo "table $GP_ROUTE_TABLE"; echo "prio $GP_ROUTE_PRIO"; echo "link $link"; echo "mtu $mtu"; echo "via $ip"
+    for n in $routes $GP_EXTRA_ROUTES; do echo "route $n"; done
+  } > "$req"
+  call_helper apply "$req"
+  # Tahap 2: DNS hanya kalau ada domain yang dirutekan DAN DNS VPN terbukti menjawab (dicek 5×)
+  if [[ -n $domains && -n $dns ]]; then
+    local k ok=0 first="${dns%% *}"
+    for k in 1 2 3 4 5; do $PY "$DIR/dns-probe.py" "$first" >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
+    if (( ok )); then
+      {
+        echo "table $GP_ROUTE_TABLE"; echo "prio $GP_ROUTE_PRIO"; echo "link $link"; echo "mtu $mtu"; echo "via $ip"
+        for n in $routes $GP_EXTRA_ROUTES; do echo "route $n"; done
+        for n in $dns; do echo "dns $n"; done
+        for n in $domains; do echo "domain $n"; done
+      } > "$req"
+      call_helper apply "$req"
+    else
+      dns=""; err "DNS VPN ($first) tidak menjawab lewat tunnel — DNS host TIDAK diubah, hanya route yang dipasang."
+    fi
+  else
+    dns=""
+  fi
+  rm -f "$req"
+  n=$(wc -w <<<"$routes $GP_EXTRA_ROUTES")
+  say "Gateway  : $ip lewat $link (table $GP_ROUTE_TABLE, rule iif lo prio $GP_ROUTE_PRIO)"
+  say "Route    : $(tr '\n' ' ' <<<"$routes") $GP_EXTRA_ROUTES"
+  if [[ -n $dns ]]; then
+    say "DNS VPN  : ${dns}   domain: ${domains}$( [[ $domains == ALL ]] && echo '  (SEMUA query lewat VPN selama tersambung)')"
+    [[ $domains == ALL ]] || [[ -n $domains ]] || say "Catatan: tidak ada search domain dari server — isi GP_DOMAINS kalau nama internal tidak resolve."
+  else
+    say "DNS VPN  : tidak dipasang (tidak ada domain yang dirutekan) — internet host tidak terpengaruh"
+  fi
+  notify "Routes & DNS VPN aktif" "$n route via $ip · DNS ${dns:-tidak dipasang}"
+}
+
+cmd_routes() {
+  local link="$GP_LINK"
+  [[ -z $link || ! -e /sys/class/net/$link ]] && running 2>/dev/null && link=$(host_link 2>/dev/null || true)
+  say "== ip rule (table $GP_ROUTE_TABLE) =="
+  ip rule list | grep -E "(lookup|table) $GP_ROUTE_TABLE\b" || say "(belum ada — jalankan: globalprotect sync)"
+  say "== ip route table $GP_ROUTE_TABLE =="
+  ip route show table "$GP_ROUTE_TABLE" 2>/dev/null || say "(kosong)"
+  say "== DNS di ${link:-?} =="
+  if [[ -n $link ]]; then resolvectl status "$link" 2>/dev/null | grep -A4 -E 'DNS Servers|DNS Domain' || say "(belum diset)"; else say "(container tidak jalan, link tidak diketahui)"; fi
+}
+
+cmd_status() {
+  local json=0 state=stopped dok=yes run=false tun="" ip="" mtu="" routes="" nr=0 synced=false dns="" domains="" REPLY_DNS REPLY_DOMAINS error=""
+  [[ ${1:-} == --json ]] && json=1
+  if ! docker_ok; then
+    dok=no state=error error="docker unreachable without sudo: run 'easyconnect setup', then reboot"
+  elif running; then
+    run=true
+    ip=$(container_ip)
+    if tun=$(tun_if) && tun_has_routes "$tun"; then
+      state=connected
+      routes=$(tun_routes "$tun" "$ip" || true)
+      nr=$(wc -w <<<"$routes")
+      mtu=$(tun_mtu "$tun")
+      if ip route show table "$GP_ROUTE_TABLE" 2>/dev/null | grep -q .; then synced=true; fi
+    else
+      state=waiting
+    fi
+    local l
+    vpn_dns_domains; dns=$REPLY_DNS; domains=$REPLY_DOMAINS
+    if [[ $synced == true ]]; then
+      l=$(host_link 2>/dev/null || true)
+      [[ -n $l ]] && { dns=$(resolvectl dns "$l" 2>/dev/null | sed -n 's/^[^:]*: //p'); domains=$(resolvectl domain "$l" 2>/dev/null | sed -n 's/^[^:]*: //p' | tr -d '~'); }
+    fi
+  fi
+  # Fail-safe: login ditolak saat masih menyambung → hentikan container
+  if [[ $run == true && $state == waiting ]]; then
+    local REASON=""
+    if stop_on_auth_failure; then run=false; state=stopped; ip=""; tun=""; error="login ditolak: $REASON (container dihentikan, tidak retry)"; fi
+  fi
+  if [[ $state == stopped && -z $error && -s $ERR_FILE ]]; then error="login terakhir ditolak: $(head -n1 "$ERR_FILE")"; fi
+  # Self-healing: tunnel hilang tapi route lama masih terpasang → lepas otomatis
+  if [[ $state != connected && $synced == true ]]; then call_helper clear "$GP_ROUTE_TABLE" >/dev/null 2>&1 || true; synced=false; fi
+  # Watchdog DNS (hanya kalau SEMUA DNS lewat VPN)
+  if [[ $state == connected && $synced == true && $GP_DNS_ALL == 1 && -z $GP_DOMAINS && -n $dns ]]; then
+    if ! $PY "$DIR/dns-probe.py" "${dns%% *}" >/dev/null 2>&1; then
+      call_helper clear "$GP_ROUTE_TABLE" >/dev/null 2>&1 || true; synced=false
+      error="DNS VPN (${dns%% *}) tidak menjawab — sync dilepas otomatis agar DNS host aman. Cek: globalprotect log"
+      notify "DNS VPN tidak menjawab" "Sync route/DNS dilepas otomatis supaya internet host aman."
+    fi
+  fi
+  if (( json )); then
+    $PY "$DIR/status-json.py" "$state" "$dok" "$run" "$tun" "$ip" "$mtu" "$nr" "$synced" "${dns% }" "${domains% }" "cli" "$GP_BASE_TAG" "$error"
+    return 0
+  fi
+  say "GlobalProtect VPN  (gpclient, base $GP_BASE_TAG → $GP_PORTAL)"
+  case $state in
+    error) say "  Docker    : BELUM bisa tanpa sudo → jalankan: easyconnect setup, lalu reboot" ;;
+    stopped) say "  Container : mati  →  globalprotect start"; [[ -n $error ]] && say "  Login     : $error" ;;
+    waiting) say "  Container : jalan ($ip), menyambung / belum ada route  →  globalprotect log" ;;
+    connected)
+      say "  Container : jalan ($ip)   tunnel: $tun mtu $mtu   $nr route via tun"
+      say "  Host sync : $([[ $synced == true ]] && echo "AKTIF (table $GP_ROUTE_TABLE, rule iif lo)" || echo "BELUM  →  globalprotect sync")"
+      ;;
+  esac
+  if [[ $state == connected && $synced == true ]]; then say "  DNS VPN   : ${dns:-tidak dipasang}   domain: ${domains:-?}"; fi
+  [[ -n $error ]] && return 1
+  return 0
+}
+
+LOG_NOISE='Downloading|Extracting|Pull complete|Pulling fs layer|Download complete|Already exists|Verifying Checksum|^Waiting$|^(Container|Network|Image) .*(Creat|Start|Stop|Remov|Recreat|Pull|Statu)|^[\r ]*$'
+cmd_log() {
+  need_docker
+  local -a opts=(--tail 200) args=() raw=0 a
+  for a in "$@"; do case $a in -f) opts=(-f --tail 200) ;; -a|--all) raw=1 ;; *) args+=("$a") ;; esac; done
+  if (( raw )); then dk logs "${opts[@]}" "$NAME" "${args[@]}" 2>&1
+  else dk logs "${opts[@]}" "$NAME" 2>&1 | sed -u 's/\r$//' | grep --line-buffered -vE "$LOG_NOISE" || true; fi
+}
+
+cmd_edit() {
+  local f="$DIR/.env"
+  [[ ${1:-} == config ]] && f="$CONFIG"
+  if [[ ! -f $f && -f $DIR/.env.example ]]; then cp "$DIR/.env.example" "$f"; chmod 600 "$f"; say "Dibuat $f dari .env.example — isi lalu simpan (chmod 600)."; fi
+  if [[ -n ${EDITOR:-} ]]; then "$EDITOR" "$f"; else xdg-open "$f" >/dev/null 2>&1 & fi
+}
+cmd_setup() {  # bagian yang butuh root, sekali: grup docker, helper easyconnect-sync, sudoers NOPASSWD
+  local self="$DIR/setup-root.sh"
+  [[ -f $self ]] || { err "setup-root.sh tidak ada di $DIR (pasang ulang dari repo)"; exit 1; }
+  if (( EUID == 0 )); then exec /usr/bin/bash "$self" "$USER"; fi
+  if is_tty; then exec sudo /usr/bin/bash "$self" "$USER"; fi
+  say "Butuh password admin (dialog Omarchy akan muncul)…"
+  exec pkexec /usr/bin/bash "$self" "$USER"
+}
+
+case "${1:-}" in
+  build) cmd_build ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) need_docker; running && compose down --remove-orphans || true; cmd_start ;;
+  sync) cmd_sync ;;
+  unsync) cmd_unsync ;;
+  routes) cmd_routes ;;
+  status) shift; cmd_status "$@" ;;
+  log) shift; cmd_log "$@" ;;
+  logs) open_terminal "$HOME/.local/bin/globalprotect log -f" ;;
+  edit) shift; cmd_edit "$@" ;;
+  setup) cmd_setup ;;
+  compose) shift; compose "$@" ;;
+  -h|--help|help|"")
+    sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+  *) err "Perintah tidak dikenal: $1 (lihat: globalprotect --help)"; exit 2 ;;
+esac
