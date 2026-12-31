@@ -159,6 +159,9 @@ cmd_start() {
   image_ready || cmd_build
   mkdir -p "$HOME/.gpdata"
   rm -f "$ERR_FILE"
+  # Buang route/DNS VPN lama sebelum nyala: DNS VPN yang tertinggal di link bridge (mati) membuat query container
+  # untuk hostname portal dijawab resolved lewat resolver VPN yang sudah tidak ada → portal tak resolve → login gagal.
+  call_helper clear "$GP_ROUTE_TABLE" >/dev/null 2>&1 || true
   compose up -d
   say "Container $NAME nyala, login ke $GP_PORTAL…"
   local i REASON="" tun
@@ -287,8 +290,15 @@ cmd_status() {
     if stop_on_auth_failure; then run=false; state=stopped; ip=""; tun=""; error="login ditolak: $REASON (container dihentikan, tidak retry)"; fi
   fi
   if [[ $state == stopped && -z $error && -s $ERR_FILE ]]; then error="login terakhir ditolak: $(head -n1 "$ERR_FILE")"; fi
-  # Self-healing: tunnel hilang tapi route lama masih terpasang → lepas otomatis
-  if [[ $state != connected && $synced == true ]]; then call_helper clear "$GP_ROUTE_TABLE" >/dev/null 2>&1 || true; synced=false; fi
+  # Self-healing: container mati / tunnel hilang tapi route+DNS lama masih terpasang → lepas otomatis.
+  # Wajib juga saat container sudah mati (bukan cuma tunnel hilang): DNS VPN di link bridge yang mati bikin
+  # nama portal (domain VPN) tidak resolve dari container → VPN tidak bisa start lagi.
+  if [[ $state != connected ]]; then
+    if [[ $synced == true ]] || ip route show table "$GP_ROUTE_TABLE" 2>/dev/null | grep -q . || [[ -f /run/easyconnect-sync/applied-$GP_ROUTE_TABLE ]]; then
+      call_helper clear "$GP_ROUTE_TABLE" >/dev/null 2>&1 || true
+    fi
+    synced=false
+  fi
   # Watchdog DNS (hanya kalau SEMUA DNS lewat VPN)
   if [[ $state == connected && $synced == true && $GP_DNS_ALL == 1 && -z $GP_DOMAINS && -n $dns ]]; then
     if ! $PY "$DIR/dns-probe.py" "${dns%% *}" >/dev/null 2>&1; then
